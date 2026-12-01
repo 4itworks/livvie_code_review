@@ -39,6 +39,15 @@ export function resolveReviewEvent(
   return requestChanges ? "REQUEST_CHANGES" : "APPROVE";
 }
 
+/** Detects the 422 GitHub returns when a token approves/requests changes on its own PR. */
+export function isSelfApprovalError(error: unknown): boolean {
+  const err = error as Record<string, unknown> | undefined;
+  if (err?.status !== 422) return false;
+  const response = err.response as Record<string, unknown> | undefined;
+  const details = JSON.stringify(response?.data || err?.message || "");
+  return /own pull request/i.test(details);
+}
+
 function resolvePerspectiveNames(
   foundBy: string[],
   perspectiveNameMap: Map<string, string>,
@@ -66,65 +75,48 @@ export async function postReview(
     maxComments,
     perspectiveNameMap,
   );
-  const body = buildReviewBody(
-    consolidated,
-    postedFindings,
-    perspectiveNameMap,
-    respectAuthorReplies,
-    dismissedCount,
-  );
-
   const hasFindings = consolidated.findings.length > 0;
   const requestChanges =
     hasFindings && consolidated.findings.some((f) => requestChangesOn.has(f.severity));
-  const event = resolveReviewEvent(requestChanges, options.submitAs, options.selfAuthored);
+  const submitAs = options.submitAs ?? "auto";
+  const selfAuthored = options.selfAuthored === true;
+  const event = resolveReviewEvent(requestChanges, submitAs, selfAuthored);
+  // Only explain the downgrade when it is caused by authorship, not by an explicit `comment`.
+  const degradedBySelfAuthorship = event === "COMMENT" && submitAs === "auto" && selfAuthored;
+
+  const buildBody = (selfAuthoredNote: boolean, posted: Set<ReviewFinding> = postedFindings) =>
+    buildReviewBody(
+      consolidated,
+      posted,
+      perspectiveNameMap,
+      respectAuthorReplies,
+      dismissedCount,
+      selfAuthoredNote,
+    );
+
+  const submit = (reviewEvent: ReviewEvent, selfAuthoredNote: boolean) =>
+    createReviewWithInlineFallback(octokit, {
+      owner,
+      repo,
+      pullNumber,
+      event: reviewEvent,
+      body: buildBody(selfAuthoredNote),
+      summaryBody: buildBody(selfAuthoredNote, new Set()),
+      comments,
+    });
 
   core.info(`Posting ${event} review with ${comments.length} inline comments...`);
 
   let reviewId: number;
-
   try {
-    const response = await octokit.rest.pulls.createReview({
-      owner,
-      repo,
-      pull_number: pullNumber,
-      body,
-      event,
-      comments,
-    });
-    reviewId = response.data.id;
+    reviewId = await submit(event, degradedBySelfAuthorship);
   } catch (error: unknown) {
-    if (comments.length > 0 && shouldRetryWithoutInline(error)) {
-      core.warning("GitHub rejected inline comments, retrying as single-line...");
-
-      const singleLineComments = comments.map((c) => ({
-        path: c.path,
-        line: c.line,
-        side: c.side as "RIGHT",
-        body: c.body,
-      }));
-
-      try {
-        const response = await octokit.rest.pulls.createReview({
-          owner,
-          repo,
-          pull_number: pullNumber,
-          body,
-          event,
-          comments: singleLineComments,
-        });
-        reviewId = response.data.id;
-      } catch {
-        core.warning("Single-line comments also rejected, posting summary only...");
-        const response = await octokit.rest.pulls.createReview({
-          owner,
-          repo,
-          pull_number: pullNumber,
-          body: buildReviewBody(consolidated, new Set(), perspectiveNameMap),
-          event,
-        });
-        reviewId = response.data.id;
-      }
+    // Safety net: identity detection can miss (e.g. installation tokens cannot call
+    // users.getAuthenticated, or the PR is owned by a bot account under another login).
+    // Degrade to COMMENT instead of losing the whole review.
+    if (event !== "COMMENT" && submitAs !== "approve" && isSelfApprovalError(error)) {
+      core.warning("GitHub rejected the review event as self-approval; retrying as COMMENT...");
+      reviewId = await submit("COMMENT", true);
     } else {
       throw error;
     }
@@ -135,6 +127,68 @@ export async function postReview(
   await dismissStaleReviews(octokit, owner, repo, pullNumber, reviewId);
 
   return reviewId;
+}
+
+interface CreateReviewParams {
+  owner: string;
+  repo: string;
+  pullNumber: number;
+  event: ReviewEvent;
+  body: string;
+  /** Body used when only the summary can be posted (no inline comments). */
+  summaryBody: string;
+  comments: ReviewComment[];
+}
+
+/** Creates the review, falling back to single-line comments and then to summary only. */
+async function createReviewWithInlineFallback(
+  octokit: Octokit,
+  { owner, repo, pullNumber, event, body, summaryBody, comments }: CreateReviewParams,
+): Promise<number> {
+  try {
+    const response = await octokit.rest.pulls.createReview({
+      owner,
+      repo,
+      pull_number: pullNumber,
+      body,
+      event,
+      comments,
+    });
+    return response.data.id;
+  } catch (error: unknown) {
+    if (!(comments.length > 0 && shouldRetryWithoutInline(error))) throw error;
+
+    core.warning("GitHub rejected inline comments, retrying as single-line...");
+
+    const singleLineComments = comments.map((c) => ({
+      path: c.path,
+      line: c.line,
+      side: c.side as "RIGHT",
+      body: c.body,
+    }));
+
+    try {
+      const response = await octokit.rest.pulls.createReview({
+        owner,
+        repo,
+        pull_number: pullNumber,
+        body,
+        event,
+        comments: singleLineComments,
+      });
+      return response.data.id;
+    } catch {
+      core.warning("Single-line comments also rejected, posting summary only...");
+      const response = await octokit.rest.pulls.createReview({
+        owner,
+        repo,
+        pull_number: pullNumber,
+        body: summaryBody,
+        event,
+      });
+      return response.data.id;
+    }
+  }
 }
 
 function buildComments(
@@ -256,11 +310,19 @@ export function buildReviewBody(
   perspectiveNameMap: Map<string, string>,
   respectAuthorReplies: boolean = false,
   dismissedCount: number = 0,
+  selfAuthored: boolean = false,
 ): string {
   const parts: string[] = [];
 
   parts.push(`## ${REVIEW_SIGNATURE}`);
   parts.push("");
+
+  if (selfAuthored) {
+    parts.push(
+      "> ℹ️ This PR is authored by the same identity the review bot runs as, so GitHub does not allow it to approve or request changes here. Findings are posted as comments instead.",
+    );
+    parts.push("");
+  }
 
   const { stats } = consolidated;
   const statParts: string[] = [];

@@ -10,6 +10,7 @@ import {
   shouldRetryWithoutInline,
   calculateStartLine,
   postReview,
+  isSelfApprovalError,
 } from "./post.js";
 import { isSuggestionBalanced } from "./suggestion.js";
 import { isLineInDiff } from "./diff.js";
@@ -612,5 +613,150 @@ describe("postReview submit-as (self-authored PRs)", () => {
       (octokit as unknown as { rest: { pulls: { createReview: ReturnType<typeof vi.fn> } } }).rest
         .pulls.createReview,
     ).toHaveBeenCalledWith(expect.objectContaining({ event: "APPROVE" }));
+  });
+});
+
+describe("isSelfApprovalError", () => {
+  const selfError = (message: string) => Object.assign(new Error(message), { status: 422 });
+
+  it("detects the approve variant from the error message", () => {
+    expect(isSelfApprovalError(selfError("Review Can not approve your own pull request"))).toBe(
+      true,
+    );
+  });
+
+  it("detects the request-changes variant", () => {
+    expect(isSelfApprovalError(selfError("Can not request changes on your own pull request"))).toBe(
+      true,
+    );
+  });
+
+  it("detects it from response.data (real Octokit RequestError shape)", () => {
+    const error = Object.assign(new Error("Unprocessable Entity"), {
+      status: 422,
+      response: {
+        data: {
+          message: "Unprocessable Entity",
+          errors: ["Can not approve your own pull request"],
+        },
+      },
+    });
+    expect(isSelfApprovalError(error)).toBe(true);
+  });
+
+  it("is not triggered by inline-position 422s or non-422 errors", () => {
+    expect(isSelfApprovalError(selfError("position is not part of the diff"))).toBe(false);
+    expect(isSelfApprovalError(new Error("own pull request"))).toBe(false);
+    expect(isSelfApprovalError(undefined)).toBe(false);
+  });
+});
+
+describe("postReview self-approval recovery and note", () => {
+  function makeOctokit() {
+    return {
+      rest: {
+        pulls: {
+          createReview: vi.fn().mockResolvedValue({ data: { id: 42 } }),
+          listReviews: vi.fn().mockResolvedValue({ data: [] }),
+          dismissReview: vi.fn(),
+          listCommentsForReview: vi.fn().mockResolvedValue({ data: [] }),
+          deleteReviewComment: vi.fn(),
+          updateReview: vi.fn(),
+        },
+      },
+      paginate: vi.fn().mockResolvedValue([]),
+    } as unknown as import("@octokit/rest").Octokit;
+  }
+  const createReviewOf = (o: unknown) =>
+    (o as { rest: { pulls: { createReview: ReturnType<typeof vi.fn> } } }).rest.pulls.createReview;
+  const selfError = () =>
+    Object.assign(new Error("Review Can not approve your own pull request"), { status: 422 });
+
+  async function run(
+    octokit: import("@octokit/rest").Octokit,
+    options?: Parameters<typeof postReview>[11],
+  ) {
+    return postReview(
+      octokit,
+      "owner",
+      "repo",
+      1,
+      makeConsolidated({ findings: [makeFinding()] }),
+      [makeDiffFile("lib/main.dart")],
+      new Set(["high"]),
+      10,
+      new Map<string, string>(),
+      false,
+      0,
+      options,
+    );
+  }
+
+  it("adds the identity note only when the downgrade is caused by authorship", async () => {
+    const auto = makeOctokit();
+    await run(auto, { submitAs: "auto", selfAuthored: true });
+    expect(createReviewOf(auto).mock.calls[0][0].body).toContain("same identity");
+
+    const forced = makeOctokit();
+    await run(forced, { submitAs: "comment", selfAuthored: true });
+    expect(createReviewOf(forced).mock.calls[0][0].body).not.toContain("same identity");
+  });
+
+  it("retries as COMMENT (with the note) when detection missed and GitHub returns 422", async () => {
+    const octokit = makeOctokit();
+    createReviewOf(octokit).mockRejectedValueOnce(selfError());
+
+    const id = await run(octokit, { submitAs: "auto", selfAuthored: false });
+
+    const calls = createReviewOf(octokit).mock.calls;
+    expect(id).toBe(42);
+    expect(calls).toHaveLength(2);
+    expect(calls[0][0].event).toBe("APPROVE");
+    expect(calls[1][0].event).toBe("COMMENT");
+    expect(calls[1][0].body).toContain("same identity");
+    expect(calls[1][0].comments).toHaveLength(1);
+  });
+
+  it("recovers even if the inline-fallback chain runs first on the self-approval 422", async () => {
+    const octokit = makeOctokit();
+    // Error text also matches the inline regex ("line"), so the inline fallback chain is entered.
+    const ambiguous = Object.assign(new Error("Can not approve your own pull request (inline)"), {
+      status: 422,
+    });
+    createReviewOf(octokit)
+      .mockRejectedValueOnce(ambiguous)
+      .mockRejectedValueOnce(ambiguous)
+      .mockRejectedValueOnce(ambiguous)
+      .mockResolvedValue({ data: { id: 7 } });
+
+    const id = await run(octokit);
+
+    expect(id).toBe(7);
+    const last = createReviewOf(octokit).mock.calls.at(-1)![0];
+    expect(last.event).toBe("COMMENT");
+  });
+
+  it("does not retry when submit-as is approve (legacy behavior surfaces the error)", async () => {
+    const octokit = makeOctokit();
+    createReviewOf(octokit).mockRejectedValue(selfError());
+
+    await expect(run(octokit, { submitAs: "approve" })).rejects.toThrow("own pull request");
+    expect(createReviewOf(octokit)).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not retry when the review is already a COMMENT", async () => {
+    const octokit = makeOctokit();
+    createReviewOf(octokit).mockRejectedValue(selfError());
+
+    await expect(run(octokit, { submitAs: "comment" })).rejects.toThrow("own pull request");
+    expect(createReviewOf(octokit)).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not retry on unrelated failures", async () => {
+    const octokit = makeOctokit();
+    createReviewOf(octokit).mockRejectedValue(new Error("network down"));
+
+    await expect(run(octokit)).rejects.toThrow("network down");
+    expect(createReviewOf(octokit)).toHaveBeenCalledTimes(1);
   });
 });

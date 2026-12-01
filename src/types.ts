@@ -145,7 +145,6 @@ export interface PipelineConfig {
   maxComments: number;
   respectAuthorReplies: boolean;
   submitAs: SubmitAs;
-  selfAuthored: boolean;
   fetchConcurrency: number;
   llmConcurrency: number;
   safetyMargin: number;

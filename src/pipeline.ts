@@ -220,6 +220,8 @@ export async function runPipeline(
 
   core.startGroup("Stage 5: Post");
   const perspectiveNameMap = new Map(perspectives.map((p) => [p.id, p.name]));
+  const selfAuthored =
+    config.submitAs === "auto" ? await detectSelfAuthored(octokit, config.prAuthorLogin) : false;
   const reviewId = await postReview(
     octokit,
     config.owner,
@@ -232,9 +234,38 @@ export async function runPipeline(
     perspectiveNameMap,
     config.respectAuthorReplies,
     dismissedCount,
-    { submitAs: config.submitAs, selfAuthored: config.selfAuthored },
+    { submitAs: config.submitAs, selfAuthored },
   );
   core.endGroup();
 
   return { reviewId, findingCount: consolidated.findings.length };
+}
+
+/**
+ * Detects whether the authenticated token belongs to the PR author. GitHub
+ * rejects APPROVE/REQUEST_CHANGES from the PR's own author (422 "Can not
+ * approve your own pull request"), so such reviews must be posted as COMMENT.
+ * Logins are compared case-insensitively. A failed lookup (e.g. installation
+ * tokens cannot call users.getAuthenticated) degrades to `false`; postReview
+ * still recovers from the resulting 422 by retrying as COMMENT.
+ */
+export async function detectSelfAuthored(
+  octokit: InstanceType<typeof Octokit>,
+  prAuthorLogin: string,
+): Promise<boolean> {
+  if (!prAuthorLogin) return false;
+  try {
+    const { data: authenticated } = await octokit.rest.users.getAuthenticated();
+    const selfAuthored = authenticated.login.toLowerCase() === prAuthorLogin.toLowerCase();
+    if (selfAuthored) {
+      core.info(`PR author @${prAuthorLogin} is the authenticated identity.`);
+    }
+    return selfAuthored;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    core.warning(
+      `Could not resolve the authenticated user ("${message}") — assuming not self-authored.`,
+    );
+    return false;
+  }
 }

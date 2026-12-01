@@ -1,10 +1,17 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import * as core from "@actions/core";
 
 vi.mock("@actions/core");
 vi.mock("@octokit/rest", () => {
   return {
     Octokit: class MockOctokit {
-      constructor() {}
+      /** Static so tests can control getAuthenticated() per test case. */
+      static authenticatedLogin = "";
+      rest = {
+        users: {
+          getAuthenticated: async () => ({ data: { login: MockOctokit.authenticatedLogin } }),
+        },
+      };
     },
   };
 });
@@ -18,7 +25,7 @@ vi.mock("./llm-batch.js");
 vi.mock("./consolidation.js");
 vi.mock("./post.js");
 
-import { runPipeline } from "./pipeline.js";
+import { runPipeline, detectSelfAuthored } from "./pipeline.js";
 import { fetchDiff, fetchFileContentsParallel } from "./diff.js";
 import { filterIgnoredFiles } from "./ignore-patterns.js";
 import { countTokens, calculateTokenBudget } from "./tokenizer.js";
@@ -68,7 +75,6 @@ function makeConfig(overrides: Partial<PipelineConfig> = {}): PipelineConfig {
     maxComments: 10,
     respectAuthorReplies: false,
     submitAs: "auto",
-    selfAuthored: false,
     fetchConcurrency: 5,
     llmConcurrency: 3,
     safetyMargin: 500,
@@ -404,5 +410,76 @@ describe("runPipeline", () => {
       perspectives,
       config,
     );
+  });
+});
+
+describe("detectSelfAuthored", () => {
+  const octokitWith = (getAuthenticated: () => Promise<unknown>) =>
+    ({ rest: { users: { getAuthenticated } } }) as unknown as Parameters<
+      typeof detectSelfAuthored
+    >[0];
+
+  it("is true when the authenticated login equals the PR author (case-insensitive)", async () => {
+    const octokit = octokitWith(async () => ({ data: { login: "Livvie-DevOps" } }));
+    await expect(detectSelfAuthored(octokit, "livvie-devops")).resolves.toBe(true);
+  });
+
+  it("is false for a different author", async () => {
+    const octokit = octokitWith(async () => ({ data: { login: "bot" } }));
+    await expect(detectSelfAuthored(octokit, "human")).resolves.toBe(false);
+  });
+
+  it("skips the API call when the PR author is unknown", async () => {
+    const getAuthenticated = vi.fn();
+    await expect(detectSelfAuthored(octokitWith(getAuthenticated), "")).resolves.toBe(false);
+    expect(getAuthenticated).not.toHaveBeenCalled();
+  });
+
+  it("degrades to false (with a warning) when the lookup fails", async () => {
+    const octokit = octokitWith(async () => {
+      throw new Error("Resource not accessible by integration");
+    });
+    await expect(detectSelfAuthored(octokit, "bot")).resolves.toBe(false);
+    expect(core.warning).toHaveBeenCalled();
+  });
+});
+
+describe("runPipeline self-authored wiring", () => {
+  async function runWith(login: string, overrides: Partial<PipelineConfig> = {}) {
+    const config = makeConfig(overrides);
+    const perspectives = [makePerspective("security", "Security Expert")];
+    const keptFiles = [makeDiffFile("lib/main.dart")];
+
+    vi.mocked(fetchDiff).mockResolvedValue(keptFiles);
+    vi.mocked(filterIgnoredFiles).mockReturnValue({ kept: keptFiles, ignored: [] });
+    vi.mocked(createBatches).mockReturnValue([makeBatch(0, ["lib/main.dart"])]);
+    vi.mocked(reviewBatchFromPerspective).mockResolvedValue(
+      makeBatchResult(0, "security", "Security Expert"),
+    );
+    vi.mocked(consolidateReviews).mockReturnValue(makeConsolidated());
+    vi.mocked(postReview).mockResolvedValue(100);
+
+    const { Octokit } = (await import("@octokit/rest")) as unknown as {
+      Octokit: { authenticatedLogin: string };
+    };
+    Octokit.authenticatedLogin = login;
+
+    await runPipeline(config, perspectives);
+    return vi.mocked(postReview).mock.lastCall!.at(-1);
+  }
+
+  it("passes selfAuthored=true when the token owns the PR (submit-as auto)", async () => {
+    expect(await runWith("test-author")).toEqual({ submitAs: "auto", selfAuthored: true });
+  });
+
+  it("passes selfAuthored=false when the token is someone else", async () => {
+    expect(await runWith("someone-else")).toEqual({ submitAs: "auto", selfAuthored: false });
+  });
+
+  it("does not look up the identity unless submit-as is auto", async () => {
+    expect(await runWith("test-author", { submitAs: "comment" })).toEqual({
+      submitAs: "comment",
+      selfAuthored: false,
+    });
   });
 });
