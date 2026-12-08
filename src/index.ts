@@ -3,6 +3,7 @@ import * as fs from "fs";
 import { Octokit } from "@octokit/rest";
 import { runPipeline } from "./pipeline.js";
 import type { PipelineConfig } from "./types.js";
+import { parseSubmitAs } from "./submit-as.js";
 import { parseIgnorePatterns } from "./ignore-patterns.js";
 import { loadAgents } from "./agent-loader.js";
 
@@ -181,6 +182,7 @@ async function run(): Promise<void> {
       requestChangesOn: parseLevelList(core.getInput("request-changes-on"), "request-changes-on"),
       maxComments: parsePositiveInt(core.getInput("max-comments"), "max-comments", 25),
       respectAuthorReplies: core.getInput("respect-author-replies") === "true",
+      submitAs: parseSubmitAs(core.getInput("submit-as")),
       fetchConcurrency: 5,
       llmConcurrency: 3,
       safetyMargin: parsePositiveInt(core.getInput("safety-margin"), "safety-margin", 500),
